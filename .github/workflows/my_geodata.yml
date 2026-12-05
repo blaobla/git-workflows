@@ -149,7 +149,7 @@ jobs:
         if: steps.chk.outputs.changed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tags.outputs.release_tag }}
+          tag_name: latest
           name: Minimal Geo Data (Auto Updated)
           files: |
             out/geosite.dat
@@ -159,4 +159,4 @@ jobs:
             out/SOURCES.sha256
           overwrite_files: true
           prerelease: false
-          make_latest: ${{ steps.tags.outputs.release_tag == 'latest' }}
+          make_latest: true
