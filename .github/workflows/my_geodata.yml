@@ -1,0 +1,116 @@
+name: 🚀 Build Minimal GeoIP & GeoSite for dae [Loyalsoldier]
+
+on:
+  schedule:
+    - cron: '30 23 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-geodata
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Loyalsoldier/domain-list-custom (geosite builder)
+        uses: actions/checkout@v4
+        with:
+          repository: Loyalsoldier/domain-list-custom
+          path: custom
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: custom/go.mod
+          cache-dependency-path: custom/go.sum
+
+      - name: Install v2dat (unpack only)
+        run: |
+          go install github.com/urlesistiana/v2dat@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Download Loyalsoldier upstream files
+        run: |
+          set -euo pipefail
+          mkdir -p src unpacked data out
+          curl -fsSL --retry 3 -o src/geosite.dat \
+            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+          curl -fsSL --retry 3 -o src/geoip.dat \
+            https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat
+
+      - name: Check whether upstream changed
+        id: chk
+        run: |
+          set -euo pipefail
+          sha256sum src/* > out/SOURCES.sha256
+          OLD="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/SOURCES.sha256" 2>/dev/null || true)"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$OLD" = "$(cat out/SOURCES.sha256)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream unchanged, skip."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Unpack needed geosite lists
+        if: steps.chk.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cd unpacked
+          # 不指定输出目录参数,v2dat 默认写到当前目录
+          v2dat unpack geosite -f cn -f apple -f private -f category-ads-all ../src/geosite.dat
+          ls -l
+
+      - name: Build minimal geosite.dat
+        if: steps.chk.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          for t in cn apple private category-ads-all; do
+            test -s "unpacked/geosite_${t}.txt"
+            cp "unpacked/geosite_${t}.txt" "data/${t}"
+          done
+          cd custom
+          # 关掉文本列表导出和 GFWList 生成,它们不是我们需要的
+          # 即使这个构建器在收尾阶段仍然报错,geosite.dat 也已生成,所以只要文件存在就继续
+          go run ./ --datapath=../data --exportlists="" --togfwlist="" \
+            || echo "builder returned non-zero, checking geosite.dat anyway"
+          test -s publish/geosite.dat
+          ls -l publish/
+
+      - name: Collect, verify and checksum
+        if: steps.chk.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cp custom/publish/geosite.dat out/geosite.dat
+          cp src/geoip.dat out/geoip.dat
+          [ "$(wc -c < out/geosite.dat)" -gt 500000 ]
+          [ "$(wc -c < out/geoip.dat)" -gt 50000 ]
+          # 回读校验:确认四个分类都在新生成的文件里
+          mkdir -p verify && cd verify
+          for t in cn apple private category-ads-all; do
+            v2dat unpack geosite -f "$t" ../out/geosite.dat
+            test -s "geosite_${t}.txt"
+          done
+          cd ../out
+          sha256sum geosite.dat > geosite.dat.sha256sum
+          sha256sum geoip.dat > geoip.dat.sha256sum
+          ls -lh
+
+      - name: Release
+        if: steps.chk.outputs.changed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Minimal Geo Data (Auto Updated)
+          files: |
+            out/geosite.dat
+            out/geoip.dat
+            out/geosite.dat.sha256sum
+            out/geoip.dat.sha256sum
+            out/SOURCES.sha256
+          overwrite_files: true
+          prerelease: false
+          make_latest: true
