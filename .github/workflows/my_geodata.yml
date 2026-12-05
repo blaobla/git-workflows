@@ -12,6 +12,10 @@ concurrency:
   group: build-geodata
   cancel-in-progress: false
 
+env:
+  # 需要保留的 geosite 分类，空格分隔。增删分类只改这一行。
+  GEOSITE_TAGS: "cn apple private category-ads-all"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -60,15 +64,19 @@ jobs:
         run: |
           set -euo pipefail
           cd unpacked
+          ARGS=""
+          for t in $GEOSITE_TAGS; do
+            ARGS="$ARGS -f $t"
+          done
           # 不指定输出目录参数,v2dat 默认写到当前目录
-          v2dat unpack geosite -f cn -f apple -f private -f category-ads-all ../src/geosite.dat
+          v2dat unpack geosite $ARGS ../src/geosite.dat
           ls -l
 
       - name: Build minimal geosite.dat
         if: steps.chk.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          for t in cn apple private category-ads-all; do
+          for t in $GEOSITE_TAGS; do
             test -s "unpacked/geosite_${t}.txt"
             cp "unpacked/geosite_${t}.txt" "data/${t}"
           done
@@ -88,9 +96,9 @@ jobs:
           cp src/geoip.dat out/geoip.dat
           [ "$(wc -c < out/geosite.dat)" -gt 500000 ]
           [ "$(wc -c < out/geoip.dat)" -gt 50000 ]
-          # 回读校验:确认四个分类都在新生成的文件里
+          # 回读校验:确认所需分类都在新生成的文件里
           mkdir -p verify && cd verify
-          for t in cn apple private category-ads-all; do
+          for t in $GEOSITE_TAGS; do
             v2dat unpack geosite -f "$t" ../out/geosite.dat
             test -s "geosite_${t}.txt"
           done
