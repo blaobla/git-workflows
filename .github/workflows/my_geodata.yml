@@ -1,8 +1,10 @@
-name: 🚀 Build Minimal GeoIP & GeoSite for dae [Loyalsoldier]
+
+name: 🚀 Build GeoIP & GeoSite for dae [Loyalsoldier]
 
 on:
   schedule:
     - cron: '30 23 * * *'
+
   workflow_dispatch:
     inputs:
       geosite_lists:
@@ -10,6 +12,10 @@ on:
         required: false
         default: 'cn apple private category-ads-all'
         type: string
+
+  push:
+    paths:
+      - '.github/workflows/my_geodata.yml'
 
 permissions:
   contents: write
@@ -19,144 +25,193 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 定时构建时使用的默认分类；手动触发时会被 inputs 覆盖
-  DEFAULT_GEOSITE_TAGS: "cn apple private category-ads-all"
+  DEFAULT_GEOSITE_TAGS: 'cn apple private category-ads-all'
+  RELEASE_TAG: latest
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Resolve geosite tags and release tag
+      # 1. 解析分类
+      - name: Resolve geosite tags
         id: tags
         env:
           INPUT_TAGS: ${{ inputs.geosite_lists }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${INPUT_TAGS:-}" ]; then
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAGS:-}" ]; then
             TAGS="$INPUT_TAGS"
-            REL_TAG="latest-manual"
           else
             TAGS="$DEFAULT_GEOSITE_TAGS"
-            REL_TAG="latest"
           fi
-          # 规范化空白：合并连续空格、去掉首尾空格
+
           TAGS="$(echo "$TAGS" | xargs)"
+
           if [ -z "$TAGS" ]; then
             echo "::error::geosite 分类列表为空"
             exit 1
           fi
-          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$REL_TAG" >> "$GITHUB_OUTPUT"
-          echo "Resolved geosite tags: $TAGS"
-          echo "Release tag: $REL_TAG"
 
-      - name: Checkout Loyalsoldier/domain-list-custom (geosite builder)
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "Geosite tags: $TAGS"
+          echo "Release tag: $RELEASE_TAG"
+
+      # 2. 下载构建器
+      - name: Checkout Loyalsoldier/domain-list-custom
         uses: actions/checkout@v4
         with:
           repository: Loyalsoldier/domain-list-custom
           path: custom
 
+      # 3. 安装 Go
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: custom/go.mod
           cache-dependency-path: custom/go.sum
 
-      - name: Install v2dat (unpack only)
+      # 4. 安装 v2dat
+      - name: Install v2dat
         run: |
           go install github.com/urlesistiana/v2dat@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Download Loyalsoldier upstream files
+      # 5. 下载上游数据
+      - name: Download upstream files
         run: |
           set -euo pipefail
+
           mkdir -p src unpacked data out
-          curl -fsSL --retry 3 -o src/geosite.dat \
+
+          curl -fsSL --retry 3 \
+            -o src/geosite.dat \
             https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-          curl -fsSL --retry 3 -o src/geoip.dat \
+
+          curl -fsSL --retry 3 \
+            -o src/geoip.dat \
             https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat
 
-      - name: Check whether upstream changed
+      # 6. 检查上游数据是否变化
+      - name: Check upstream changes
         id: chk
-        env:
-          RELEASE_TAG: ${{ steps.tags.outputs.release_tag }}
         run: |
           set -euo pipefail
+
           sha256sum src/* > out/SOURCES.sha256
-          OLD="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SOURCES.sha256" 2>/dev/null || true)"
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$OLD" = "$(cat out/SOURCES.sha256)" ]; then
+
+          OLD="$(curl -fsSL \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SOURCES.sha256" \
+            2>/dev/null || true)"
+
+          CURRENT="$(cat out/SOURCES.sha256)"
+
+          # 只有定时任务在数据未变化时跳过
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ "$OLD" = "$CURRENT" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Upstream unchanged, skip."
+            echo "Upstream unchanged, skip scheduled build."
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Build required."
           fi
 
-      - name: Unpack needed geosite lists
+      # 7. 解包所需分类
+      - name: Unpack geosite lists
         if: steps.chk.outputs.changed == 'true'
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
+
           cd unpacked
+
           ARGS=""
           for t in $TAGS; do
             ARGS="$ARGS -f $t"
           done
-          # 不指定输出目录参数，v2dat 默认写到当前目录
-          v2dat unpack geosite $ARGS ../src/geosite.dat
-          ls -l
 
+          v2dat unpack geosite $ARGS ../src/geosite.dat
+
+          ls -lh
+
+      # 8. 构建精简 GeoSite
       - name: Build minimal geosite.dat
         if: steps.chk.outputs.changed == 'true'
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
+
           for t in $TAGS; do
             test -s "unpacked/geosite_${t}.txt"
             cp "unpacked/geosite_${t}.txt" "data/${t}"
           done
-          cd custom
-          # 关掉文本列表导出和 GFWList 生成，它们不是我们需要的
-          # 即使构建器在收尾阶段报错，geosite.dat 也已生成，所以只要文件存在就继续
-          go run ./ --datapath=../data --exportlists="" --togfwlist="" \
-            || echo "builder returned non-zero, checking geosite.dat anyway"
-          test -s publish/geosite.dat
-          ls -l publish/
 
-      - name: Collect, verify and checksum
+          cd custom
+
+          go run ./ \
+            --datapath=../data \
+            --exportlists="" \
+            --togfwlist="" \
+            || echo "Builder returned non-zero, checking output."
+
+          test -s publish/geosite.dat
+
+          ls -lh publish/
+
+      # 9. 收集并验证
+      - name: Collect and verify
         if: steps.chk.outputs.changed == 'true'
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
+
           cp custom/publish/geosite.dat out/geosite.dat
           cp src/geoip.dat out/geoip.dat
+
+          # 文件大小检查
           [ "$(wc -c < out/geosite.dat)" -gt 500000 ]
           [ "$(wc -c < out/geoip.dat)" -gt 50000 ]
-          # 回读校验：确认所需分类都在新生成的文件里
-          mkdir -p verify && cd verify
+
+          # 回读校验
+          mkdir -p verify
+          cd verify
+
           for t in $TAGS; do
             v2dat unpack geosite -f "$t" ../out/geosite.dat
             test -s "geosite_${t}.txt"
           done
+
           cd ../out
+
+          # SHA256 校验文件
           sha256sum geosite.dat > geosite.dat.sha256sum
           sha256sum geoip.dat > geoip.dat.sha256sum
+
           ls -lh
 
-      - name: Release
+      # 10. 发布到唯一 Release
+      - name: Publish latest release
         if: steps.chk.outputs.changed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Minimal Geo Data (Auto Updated)
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Custom Geodata for dae
+          body: |
+            Automatically updated GeoIP and GeoSite data.
+
+            This release always points to the latest successful build.
+
           files: |
             out/geosite.dat
             out/geoip.dat
             out/geosite.dat.sha256sum
             out/geoip.dat.sha256sum
             out/SOURCES.sha256
+
           overwrite_files: true
+          fail_on_unmatched_files: true
           prerelease: false
           make_latest: true
