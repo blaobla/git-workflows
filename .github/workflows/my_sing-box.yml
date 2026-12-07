@@ -1,12 +1,25 @@
-name: Build sing-box for OpenWrt
+name: 🎁 Build sing-box for OpenWrt
 
 on:
   # schedule:
-    # - cron: '0 3 * * *'    # 每天 03:00 UTC
-  workflow_dispatch:       # 手动
-  # push:
-    # paths:
-      # - '.github/workflows/my-openwrt-build.yml'
+  #   - cron: '0 3 * * *'    # 每天 03:00 UTC
+
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本输入：1.15 / 1.14 / 1.15.0-alpha.17 / latest'
+        required: true
+        default: '1.14'
+        type: string
+
+      build_tags:
+        description: 'Go Build Tags (逗号分隔，可自行增减)'
+        required: true
+        default: 'with_quic,with_utls,badlinkname,tfogo_checklinkname0'
+        type: string
+  push:
+    paths:
+      - '.github/workflows/my-openwrt-build.yml'
 
 permissions:
   contents: write
@@ -16,20 +29,76 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Find latest v1.14 tag
+      # ==========================================
+      # 1. 查找 sing-box 版本
+      # ==========================================
+      - name: Find sing-box version
         id: find_tag
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
 
-          TAG=$(git ls-remote --tags --refs https://github.com/SagerNet/sing-box.git \
-            | awk -F/ '{print $NF}' \
-            | grep -E '^v1\.14\.[0-9]+$' \
-            | sort -V \
-            | tail -n1)
+          echo "================================"
+          echo "输入版本: $INPUT_VERSION"
+          echo "================================"
+
+          # 获取所有正式 Tag 和预发布 Tag
+          ALL_TAGS=$(git ls-remote --tags --refs \
+            https://github.com/SagerNet/sing-box.git \
+            | awk -F/ '{print $NF}')
+
+          if [ -z "$ALL_TAGS" ]; then
+            echo "获取 sing-box Tag 失败"
+            exit 1
+          fi
+
+          # 根据输入选择版本
+          if [ "$INPUT_VERSION" = "latest" ]; then
+
+            # latest：只选择正式版本，排除 alpha、beta、rc
+            TAG=$(echo "$ALL_TAGS" \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n1 || true)
+
+          elif [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+
+            # 输入 1.15 或 1.14
+            # 自动查找该主次版本下最新 Tag，包括 alpha、beta、rc
+            PREFIX="${INPUT_VERSION//./\\.}"
+
+            TAG=$(echo "$ALL_TAGS" \
+              | grep -E "^v${PREFIX}\.[0-9]+(-[0-9A-Za-z.-]+)?$" \
+              | sort -V \
+              | tail -n1 || true)
+
+          elif [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+
+            # 输入完整版本，例如：
+            # 1.14.8
+            # 1.15.0-alpha.17
+            TAG="v${INPUT_VERSION}"
+
+            if ! echo "$ALL_TAGS" | grep -Fxq "$TAG"; then
+              echo "指定版本不存在: $TAG"
+              exit 1
+            fi
+
+          else
+            echo "版本输入格式不正确: $INPUT_VERSION"
+            echo "支持格式:"
+            echo "  1.15"
+            echo "  1.14"
+            echo "  1.15.0-alpha.17"
+            echo "  1.14.8"
+            echo "  latest"
+            exit 1
+          fi
 
           if [ -z "$TAG" ]; then
-            echo "没有找到 v1.14.x tag"
+            echo "没有找到匹配的 sing-box 版本: $INPUT_VERSION"
             exit 1
           fi
 
@@ -38,9 +107,14 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          echo "Found: $TAG"
-          echo "Version: $VERSION"
+          echo "================================"
+          echo "最终选择版本: $TAG"
+          echo "版本号: $VERSION"
+          echo "================================"
 
+      # ==========================================
+      # 2. Checkout sing-box
+      # ==========================================
       - name: Checkout sing-box
         uses: actions/checkout@v5
         with:
@@ -48,23 +122,45 @@ jobs:
           ref: ${{ steps.find_tag.outputs.tag }}
           fetch-depth: 1
 
+      # ==========================================
+      # 3. Setup Go
+      # ==========================================
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version: 'stable'
 
+      # ==========================================
+      # 4. 设置编译标签
+      # ==========================================
       - name: Set build tags
+        shell: bash
+        env:
+          INPUT_BUILD_TAGS: ${{ inputs.build_tags }}
         run: |
           set -euo pipefail
 
-          echo "BUILD_TAGS=with_quic,with_utls,badlinkname,tfogo_checklinkname0" >> "$GITHUB_ENV"
-          echo "LDFLAGS_SHARED=$(cat release/LDFLAGS)" >> "$GITHUB_ENV"
+          BUILD_TAGS="$INPUT_BUILD_TAGS"
 
-      - name: Build
+          echo "BUILD_TAGS=$BUILD_TAGS" >> "$GITHUB_ENV"
+
+          LDFLAGS_SHARED=$(cat release/LDFLAGS)
+          echo "LDFLAGS_SHARED=$LDFLAGS_SHARED" >> "$GITHUB_ENV"
+
+          echo "================================"
+          echo "BUILD TAGS:"
+          echo "$BUILD_TAGS"
+          echo "================================"
+
+      # ==========================================
+      # 5. 编译 sing-box
+      # ==========================================
+      - name: Build sing-box
         env:
           CGO_ENABLED: "0"
           GOOS: linux
           GOARCH: arm64
+          VERSION: ${{ steps.find_tag.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -74,9 +170,18 @@ jobs:
             -trimpath \
             -o dist/sing-box \
             -tags "${BUILD_TAGS}" \
-            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${{ steps.find_tag.outputs.version }}' ${LDFLAGS_SHARED} -s -w -buildid=" \
+            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid=" \
             ./cmd/sing-box
 
+          echo "================================"
+          echo "Build completed!"
+          echo "================================"
+
+          ls -lh dist/sing-box
+
+      # ==========================================
+      # 6. 安装 apk-tools
+      # ==========================================
       - name: Install apk-tools
         run: |
           set -euo pipefail
@@ -88,7 +193,14 @@ jobs:
                    cp /sbin/apk.static /mnt/apk && \
                    chmod +x /mnt/apk"
 
+          apk --version
+
+      # ==========================================
+      # 7. 构建 OpenWrt APK
+      # ==========================================
       - name: Build OpenWrt APK
+        env:
+          VERSION: ${{ steps.find_tag.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -96,17 +208,26 @@ jobs:
 
           .github/build_openwrt_apk.sh \
             "aarch64_cortex-a53" \
-            "${{ steps.find_tag.outputs.version }}" \
+            "${VERSION}" \
             "dist/sing-box" \
-            "dist/sing-box_${{ steps.find_tag.outputs.version }}_openwrt_aarch64_cortex-a53.apk"
+            "dist/sing-box_${VERSION}_openwrt_aarch64_cortex-a53.apk"
 
+          echo "================================"
+          echo "OpenWrt APK build completed!"
+          echo "================================"
+
+      # ==========================================
+      # 8. 打包 Linux ARM64 二进制
+      # ==========================================
       - name: Archive binary
+        env:
+          TAG: ${{ steps.find_tag.outputs.tag }}
         run: |
           set -euo pipefail
 
           cd dist
 
-          DIR_NAME="sing-box-${{ steps.find_tag.outputs.tag }}-linux-arm64"
+          DIR_NAME="sing-box-${TAG}-linux-arm64"
 
           mkdir -p "${DIR_NAME}"
 
@@ -117,26 +238,49 @@ jobs:
 
           rm -rf "${DIR_NAME}"
 
+      # ==========================================
+      # 9. 显示构建文件
+      # ==========================================
       - name: Show release files
         run: |
+          echo "================================"
           echo "准备上传以下文件："
+          echo "================================"
+
           ls -lh dist/
 
-      - name: Upload
+      # ==========================================
+      # 10. 上传 GitHub Actions Artifact
+      # ==========================================
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sing-box-openwrt-arm64
           path: |
             dist/*.apk
             dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 9
 
+      # ==========================================
+      # 11. 上传 GitHub Release
+      # ==========================================
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.find_tag.outputs.tag }}
           name: sing-box ${{ steps.find_tag.outputs.tag }} OpenWrt arm64
+
           body: |
             自动构建的 sing-box ${{ steps.find_tag.outputs.tag }} for OpenWrt aarch64_cortex-a53。
+
+            ### Version
+
+            `${{ steps.find_tag.outputs.version }}`
+
+            ### Build Tags
+
+            `${{ inputs.build_tags }}`
 
             ### 文件
 
