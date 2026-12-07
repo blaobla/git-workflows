@@ -10,7 +10,7 @@ on:
       geosite_lists:
         description: '要打包的 geosite 分类（空格分隔）'
         required: false
-        default: 'cn apple private category-ads-all'
+        default: 'cn apple private category-ads-all geolocation-!cn'
         type: string
 
   push:
@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DEFAULT_GEOSITE_TAGS: 'cn apple private category-ads-all'
+  DEFAULT_GEOSITE_TAGS: 'cn apple private category-ads-all geolocation-!cn'
   RELEASE_TAG: latest
 
 jobs:
