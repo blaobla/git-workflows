@@ -1,5 +1,4 @@
-
-name: 🚀 Build GeoIP & GeoSite for dae [Loyalsoldier]
+name: 🚀 Build GeoIP & GeoSite for dae [Loyalsoldier + AdRules]
 
 on:
   schedule:
@@ -75,6 +74,7 @@ jobs:
       # 4. 安装 v2dat
       - name: Install v2dat
         run: |
+          set -euo pipefail
           go install github.com/urlesistiana/v2dat@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
@@ -82,24 +82,36 @@ jobs:
       - name: Download upstream files
         run: |
           set -euo pipefail
+          cd "${{ github.workspace }}"
 
           mkdir -p src unpacked data out
 
+          # Loyalsoldier geosite（用于 cn / apple / private / geolocation-!cn）
           curl -fsSL --retry 3 \
             -o src/geosite.dat \
             https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
 
+          # Loyalsoldier geoip
           curl -fsSL --retry 3 \
             -o src/geoip.dat \
             https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat
+
+          # 下载 AdRules 域名列表
+          curl -fsSL --retry 3 \
+            -o src/adrules_domain.txt \
+            https://raw.githubusercontent.com/Cats-Team/AdRules/main/domain.txt
+
+          test -s src/adrules_domain.txt
+          echo "AdRules raw lines: $(wc -l < src/adrules_domain.txt)"
 
       # 6. 检查上游数据是否变化
       - name: Check upstream changes
         id: chk
         run: |
           set -euo pipefail
+          cd "${{ github.workspace }}"
 
-          sha256sum src/* > out/SOURCES.sha256
+          sha256sum src/geosite.dat src/geoip.dat src/adrules_domain.txt > out/SOURCES.sha256
 
           OLD="$(curl -fsSL \
             "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/SOURCES.sha256" \
@@ -107,7 +119,6 @@ jobs:
 
           CURRENT="$(cat out/SOURCES.sha256)"
 
-          # 只有定时任务在数据未变化时跳过
           if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ "$OLD" = "$CURRENT" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Upstream unchanged, skip scheduled build."
@@ -116,39 +127,70 @@ jobs:
             echo "Build required."
           fi
 
-      # 7. 解包所需分类
+      # 7. 解包所需分类（排除 category-ads-all，后面用 AdRules 替换）
       - name: Unpack geosite lists
         if: steps.chk.outputs.changed == 'true'
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
-
-          cd unpacked
+          cd "${{ github.workspace }}/unpacked"
 
           ARGS=""
           for t in $TAGS; do
+            if [ "$t" = "category-ads-all" ]; then
+              continue
+            fi
             ARGS="$ARGS -f $t"
           done
 
-          v2dat unpack geosite $ARGS ../src/geosite.dat
+          if [ -n "$ARGS" ]; then
+            v2dat unpack geosite $ARGS ../src/geosite.dat
+          fi
 
           ls -lh
 
-      # 8. 构建精简 GeoSite
+      # 8. 构建精简 GeoSite（广告用 AdRules，严格清洗并符合构建器规范）
       - name: Build minimal geosite.dat
         if: steps.chk.outputs.changed == 'true'
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
+          cd "${{ github.workspace }}"
+
+          test -s src/adrules_domain.txt
+          mkdir -p data
+
+          # 清洗 AdRules 域名：去回车/首尾空格、跳过空行与注释、剥离 hosts/ABP 前缀与后缀、校验域名合法性并去重
+          awk '
+            {
+              gsub(/\r$/, "", $0)
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+              if ($0 == "" || $0 ~ /^(#|!|\/\/|\[)/) next
+              sub(/^(0\.0\.0\.0|127\.0\.0\.1)[[:space:]]+/, "", $0)
+              sub(/^\|\|/, "", $0)
+              sub(/\^.*$/, "", $0)
+              sub(/[[:space:]#].*$/, "", $0)
+              $0 = tolower($0)
+              if ($0 ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/) {
+                print $0
+              }
+            }
+          ' src/adrules_domain.txt | LC_ALL=C sort -u > data/category-ads-all
+
+          test -s data/category-ads-all
+          echo "Using AdRules for category-ads-all ($(wc -l < data/category-ads-all) valid domains)"
 
           for t in $TAGS; do
+            if [ "$t" = "category-ads-all" ]; then
+              continue
+            fi
             test -s "unpacked/geosite_${t}.txt"
             cp "unpacked/geosite_${t}.txt" "data/${t}"
           done
 
-          cd custom
+          cd "${{ github.workspace }}/custom"
 
           go run ./ \
             --datapath=../data \
@@ -157,7 +199,6 @@ jobs:
             || echo "Builder returned non-zero, checking output."
 
           test -s publish/geosite.dat
-
           ls -lh publish/
 
       # 9. 收集并验证
@@ -167,26 +208,28 @@ jobs:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
+          cd "${{ github.workspace }}"
+
+          test -s custom/publish/geosite.dat
+          test -s src/geoip.dat
 
           cp custom/publish/geosite.dat out/geosite.dat
           cp src/geoip.dat out/geoip.dat
 
-          # 文件大小检查
           [ "$(wc -c < out/geosite.dat)" -gt 500000 ]
           [ "$(wc -c < out/geoip.dat)" -gt 50000 ]
 
-          # 回读校验
-          mkdir -p verify
-          cd verify
+          rm -rf verify && mkdir -p verify
+          cd "${{ github.workspace }}/verify"
 
           for t in $TAGS; do
             v2dat unpack geosite -f "$t" ../out/geosite.dat
             test -s "geosite_${t}.txt"
+            echo "$t: $(wc -l < geosite_${t}.txt) domains"
           done
 
-          cd ../out
+          cd "${{ github.workspace }}/out"
 
-          # SHA256 校验文件
           sha256sum geosite.dat > geosite.dat.sha256sum
           sha256sum geoip.dat > geoip.dat.sha256sum
 
@@ -198,9 +241,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: Custom Geodata for dae
+          name: Custom Geodata for dae (AdRules ads)
           body: |
             Automatically updated GeoIP and GeoSite data.
+
+            - GeoSite categories: cn / apple / private / geolocation-!cn (from Loyalsoldier)
+            - **category-ads-all**: replaced with [Cats-Team/AdRules](https://github.com/Cats-Team/AdRules) domain list
+            - GeoIP: Loyalsoldier geoip-only-cn-private
 
             This release always points to the latest successful build.
 
