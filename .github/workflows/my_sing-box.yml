@@ -1,5 +1,11 @@
 name: 🎁 Build sing-box for OpenWrt
 
+# ==========================================
+# 全局变量
+# ==========================================
+env:
+  BUILD_TAGS: ${{ inputs.build_tags || 'with_quic,with_utls,badlinkname,tfogo_checklinkname0' }}
+
 on:
   # schedule:
   #   - cron: '0 3 * * *'    # 每天 03:00 UTC
@@ -71,12 +77,6 @@ jobs:
           fi
 
           # 匹配对应主次版本的所有 Tag
-          # 包括：
-          # v1.15
-          # v1.15.0
-          # v1.15.0-alpha.17
-          # v1.15.0-rc.1
-          # v1.15.1
           PREFIX="${INPUT_VERSION//./\\.}"
 
           TAG=$(echo "$SORTED_TAGS" \
@@ -118,26 +118,20 @@ jobs:
           go-version: 'stable'
 
       # ==========================================
-      # 4. 设置编译标签
+      # 4. 显示全局编译标签
       # ==========================================
-      - name: Set build tags
+      - name: Show build tags
         shell: bash
-        env:
-          INPUT_BUILD_TAGS: ${{ inputs.build_tags }}
         run: |
           set -euo pipefail
-
-          BUILD_TAGS="$INPUT_BUILD_TAGS"
-
-          echo "BUILD_TAGS=$BUILD_TAGS" >> "$GITHUB_ENV"
-
-          LDFLAGS_SHARED=$(cat release/LDFLAGS)
-          echo "LDFLAGS_SHARED=$LDFLAGS_SHARED" >> "$GITHUB_ENV"
 
           echo "================================"
           echo "BUILD TAGS:"
           echo "$BUILD_TAGS"
           echo "================================"
+
+          LDFLAGS_SHARED=$(cat release/LDFLAGS)
+          echo "LDFLAGS_SHARED=$LDFLAGS_SHARED" >> "$GITHUB_ENV"
 
       # ==========================================
       # 5. 编译 sing-box
@@ -271,7 +265,7 @@ jobs:
 
             ### Build Tags
 
-            `${{ inputs.build_tags }}`
+            `${{ inputs.build_tags || 'with_quic,with_utls,badlinkname,tfogo_checklinkname0' }}`
 
             ### 文件
 
